@@ -1,0 +1,6 @@
+node_modules/
+state/
+queue/
+*.log
+.env
+verify_code.txt

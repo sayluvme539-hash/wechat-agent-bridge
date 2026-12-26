@@ -1,0 +1,29 @@
+{
+  "author": "Phre",
+  "description": "Connect any AI agent to WeChat through the ClawBot iLink channel, using local JSONL queues. Zero dependencies.",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./src/ilink-client.mjs"
+  },
+  "keywords": [
+    "wechat",
+    "clawbot",
+    "ilink",
+    "ai-agent",
+    "chatbot",
+    "bridge",
+    "jsonl"
+  ],
+  "license": "MIT",
+  "main": "src/ilink-client.mjs",
+  "name": "wechat-agent-bridge",
+  "scripts": {
+    "login": "node src/login.mjs",
+    "start": "node src/bridge-daemon.mjs",
+    "test": "node --test test/smoke.test.mjs"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
