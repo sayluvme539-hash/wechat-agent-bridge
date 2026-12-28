@@ -75,6 +75,7 @@ const mediaTasksDir = path.join(queueDir, "media-tasks");
 const mediaResultsDir = path.join(queueDir, "media-results");
 const mediaPendingPath = path.join(queueDir, "media-pending.json");
 const downloadTasksDir = path.join(queueDir, "download-tasks");
+const downloadAcksDir = path.join(queueDir, "download-acks");
 // Media upload relay (2026-12-29, fix C), opt-in: some hosts cannot
 // reach novac2c.cdn.weixin.qq.com (DNS resolves to mainland IPs, connect
 // times out), so direct outbound media upload always fails there while the
@@ -103,6 +104,7 @@ if (MEDIA_RELAY) {
   fs.mkdirSync(mediaTasksDir, { recursive: true });
   fs.mkdirSync(mediaResultsDir, { recursive: true });
   fs.mkdirSync(downloadTasksDir, { recursive: true });
+  fs.mkdirSync(downloadAcksDir, { recursive: true });
 }
 
 /** Sniff an image container from magic bytes (decrypted CDN payload). */
@@ -123,7 +125,7 @@ function sniffImageExt(buf) {
 // and decrypts there, and the hook resolves readiness from
 // queue/download-results/<message_id>.json. Task files carry the aes key
 // and signed CDN params: 0600, deleted by the downloader on completion.
-function writeDownloadTask(kind, item, safeMsgId, msg) {
+function writeDownloadTask(kind, item, taskId, msg) {
   const inner = kind === "image" ? item.image_item : item.file_item;
   const mediaSrc = inner?.media ?? {};
   const media = {};
@@ -132,6 +134,7 @@ function writeDownloadTask(kind, item, safeMsgId, msg) {
   }
   const now = Date.now();
   const task = {
+    task_id: taskId,
     message_id: msg.message_id,
     kind,
     media,
@@ -144,9 +147,13 @@ function writeDownloadTask(kind, item, safeMsgId, msg) {
     created_at: new Date(now).toISOString(),
     expires_at: new Date(now + MEDIA_RELAY_TTL_MS).toISOString(),
   };
-  // Idempotent on replay: same message_id overwrites the same task file.
-  writeFileAtomic0600(path.join(downloadTasksDir, `${safeMsgId}.json`), JSON.stringify(task, null, 2));
-  return `queue/download-tasks/${safeMsgId}.json`;
+  // Idempotent on replay: same task id overwrites the same task file.
+  // Fix E: ids are per-attachment (<safeMsgId>-image / -file) so a message
+  // carrying both kinds no longer overwrites one task with the other, and
+  // the record carries the id verbatim so hook/downloader/ack never
+  // re-derive it (JS and Python \w disagree on non-ASCII ids).
+  writeFileAtomic0600(path.join(downloadTasksDir, `${taskId}.json`), JSON.stringify(task, null, 2));
+  return `queue/download-tasks/${taskId}.json`;
 }
 
 function appendInbound(record) {
@@ -404,6 +411,23 @@ function stableClientId(lineIndex, rawLine, kind) {
   return `wechat-agent-bridge-${hash}`;
 }
 
+// Deterministic relay task identity (2026-12-29, fix E): the task_id is a
+// hash of line index + raw line, and filekey/aeskey derive from it. A
+// crash between persisting the pending entry and committing the offset
+// therefore re-parks (if it ever re-parks) with identical keys, so an
+// upload result from the first attempt stays decryptable and pairable;
+// task, pending entry, and result all carry the same task_id and are only
+// matched on it, never on line number alone.
+function rawLineHash(rawLine) {
+  return crypto.createHash("sha256").update(String(rawLine)).digest("hex");
+}
+function outboundTaskId(lineIndex, rawLine) {
+  return crypto.createHash("sha256").update(`${lineIndex}\n${rawLine}`).digest("hex").slice(0, 32);
+}
+function deriveTaskHex(taskId, label) {
+  return crypto.createHash("sha256").update(`${taskId}:${label}`).digest("hex").slice(0, 32);
+}
+
 // Outbound media path restriction (2026-12-29, fix B): the queue producer
 // is trusted, but a manipulated queue record must not be able to exfiltrate
 // arbitrary local files. The realpath of the file actually opened must sit
@@ -535,8 +559,9 @@ async function parkMediaLine(offset, rawLine, out, mediaField, filePath) {
   const rawsize = plaintext.length;
   const rawfilemd5 = crypto.createHash("md5").update(plaintext).digest("hex");
   const filesize = aesEcbPaddedSize(rawsize);
-  const filekey = crypto.randomBytes(16).toString("hex");
-  const aeskeyHex = crypto.randomBytes(16).toString("hex");
+  const taskId = outboundTaskId(offset, rawLine);
+  const filekey = deriveTaskHex(taskId, "filekey");
+  const aeskeyHex = deriveTaskHex(taskId, "aeskey");
   const resp = await getUploadUrl({
     baseUrl,
     token,
@@ -558,6 +583,7 @@ async function parkMediaLine(offset, rawLine, out, mediaField, filePath) {
   const createdAt = new Date(now).toISOString();
   const expiresAt = new Date(now + MEDIA_RELAY_TTL_MS).toISOString();
   const task = {
+    task_id: taskId,
     line_index: offset,
     kind,
     media_type: MEDIA_TYPE_BY_KIND[kind],
@@ -576,6 +602,8 @@ async function parkMediaLine(offset, rawLine, out, mediaField, filePath) {
   };
   writeFileAtomic0600(mediaTaskPath(offset), JSON.stringify(task, null, 2));
   pendingMedia[String(offset)] = {
+    task_id: taskId,
+    raw_line_hash: rawLineHash(rawLine),
     line_index: offset,
     to_user_id: out.to_user_id,
     kind,
@@ -586,35 +614,101 @@ async function parkMediaLine(offset, rawLine, out, mediaField, filePath) {
     expires_at: expiresAt,
     send_attempts: 0,
     caption_sent: false,
+    caption_state: out.text ? "pending" : "accepted",
+    media_state: "pending",
   };
   persistPendingMedia();
   logErr(`outbound line ${offset + 1} parked for media relay (${kind}, expires ${expiresAt})`);
 }
 
-// Send one parked entry whose upload result has landed. Returns nothing;
-// failures bump send_attempts and dead-letter on the third strike. The
-// caption_sent flag is persisted before the media send so a retry (or a
-// restart) never repeats the caption.
+// Send one parked entry whose upload result has landed (fix C, hardened
+// fix E). Sub-request state is persisted per sub-request:
+// pending -> in_flight (before the API call) -> accepted (after it). A
+// restart that finds in_flight cannot know whether the API accepted the
+// request, so it treats it as uncertain: never resent, counted against
+// the cap conservatively, and the remaining sub-request proceeds. A
+// definite API rejection (sendmessage ret!=0) resets to pending for the
+// normal retry path. This narrows, but cannot fully close, the
+// accepted-but-not-recorded window -- stable client_id is correlation
+// only until server-side dedup is verified.
+function subState(entry, which) {
+  const v = entry[`${which}_state`];
+  if (v === "pending" || v === "in_flight" || v === "accepted") return v;
+  // Legacy entries (pre-fix-E) only had caption_sent.
+  if (which === "caption") return entry.caption_sent || !entry.caption ? "accepted" : "pending";
+  return "pending";
+}
+function setSubState(entry, which, state) {
+  entry[`${which}_state`] = state;
+  if (which === "caption") entry.caption_sent = state === "accepted";
+  persistPendingMedia();
+}
+function parkedExpired(entry) {
+  return Date.now() > Date.parse(entry.expires_at);
+}
+function deadLetterExpiredParked(entry) {
+  const partial = subState(entry, "caption") === "accepted" && entry.caption
+    ? " (caption already sent; media remainder dropped)"
+    : "";
+  deadLetterParkedMedia(entry, `media relay expired unsent${partial}`);
+}
+
 async function sendParkedMedia(entry, result) {
   const lineIndex = entry.line_index;
   const userId = entry.to_user_id;
+  // TTL is a send deadline (fix E): a result that lands after expiry is
+  // not sent, instead of the old "expiry only while no result" behaviour.
+  if (parkedExpired(entry)) {
+    deadLetterExpiredParked(entry);
+    return;
+  }
   let task;
   try {
     task = JSON.parse(fs.readFileSync(mediaTaskPath(lineIndex), "utf-8"));
   } catch {
-    // Without the task file the aeskey is gone and the uploaded blob is
-    // undecryptable for the recipient; there is nothing retryable here.
     deadLetterParkedMedia(entry, "media relay task file missing; uploaded media unusable");
     return;
   }
+  if (entry.task_id && task.task_id && task.task_id !== entry.task_id) {
+    deadLetterParkedMedia(entry, "media relay task_id mismatch between pending entry and task file");
+    return;
+  }
+  // Resolve uncertain sub-requests from a previous crash before sending.
+  for (const which of ["caption", "media"]) {
+    if (subState(entry, which) === "in_flight") {
+      logErr(
+        `parked media line ${lineIndex + 1}: ${which} was in_flight at restart; ` +
+        `outcome uncertain, not resending, counting against cap`,
+      );
+      setSubState(entry, which, "accepted");
+      incrementCap(userId);
+    }
+  }
+  if (subState(entry, "media") === "accepted") {
+    cleanupParkedMedia(lineIndex);
+    return;
+  }
+  // Cap recheck for the whole remainder (fix E): if caption+media no
+  // longer fit, drop the line BEFORE sending the caption, instead of
+  // sending the caption and then dead-lettering the image.
+  const needed =
+    (entry.caption && subState(entry, "caption") === "pending" ? 1 : 0) +
+    (subState(entry, "media") === "pending" ? 1 : 0);
+  if (capCount(userId) + needed > REPLY_CAP_SUBREQUESTS) {
+    deadLetterParkedMedia(
+      entry,
+      `reply cap insufficient for parked media remainder (${needed} sub-requests needed); dropping line unsent`,
+    );
+    return;
+  }
   const contextToken = loadContextToken(stateDir, accountId, userId);
+  let inFlightWhich = null;
   try {
-    if (entry.caption && !entry.caption_sent) {
+    if (entry.caption && subState(entry, "caption") === "pending") {
       if (stopping) return;
-      if (capCount(userId) >= REPLY_CAP_SUBREQUESTS) {
-        deadLetterParkedMedia(entry, "reply cap reached before caption; dropping parked media");
-        return;
-      }
+      if (parkedExpired(entry)) { deadLetterExpiredParked(entry); return; }
+      setSubState(entry, "caption", "in_flight");
+      inFlightWhich = "caption";
       await sendTextMessage({
         baseUrl,
         token,
@@ -623,20 +717,12 @@ async function sendParkedMedia(entry, result) {
         contextToken,
         clientId: stableClientId(lineIndex, entry.raw_line, "caption"),
       });
+      setSubState(entry, "caption", "accepted");
+      inFlightWhich = null;
       incrementCap(userId);
-      entry.caption_sent = true;
-      persistPendingMedia();
     }
     if (stopping) return;
-    if (capCount(userId) >= REPLY_CAP_SUBREQUESTS) {
-      deadLetterParkedMedia(
-        entry,
-        entry.caption_sent
-          ? "reply cap reached after caption sent; parked media remainder dropped"
-          : "reply cap reached before media; dropping parked media",
-      );
-      return;
-    }
+    if (parkedExpired(entry)) { deadLetterExpiredParked(entry); return; }
     const uploaded = {
       downloadEncryptedQueryParam: result.downloadParam,
       aeskeyHex: task.aeskeyHex,
@@ -644,6 +730,8 @@ async function sendParkedMedia(entry, result) {
       fileSizeCiphertext: task.filesize,
     };
     const mediaClientId = stableClientId(lineIndex, entry.raw_line, "media");
+    setSubState(entry, "media", "in_flight");
+    inFlightWhich = "media";
     if (entry.kind === "image") {
       await sendImageMessage({ baseUrl, token, toUserId: userId, text: "", uploaded, contextToken, clientId: mediaClientId });
     } else if (entry.kind === "file") {
@@ -654,10 +742,30 @@ async function sendParkedMedia(entry, result) {
     } else {
       await sendVideoMessage({ baseUrl, token, toUserId: userId, text: "", uploaded, contextToken, clientId: mediaClientId });
     }
+    setSubState(entry, "media", "accepted");
+    inFlightWhich = null;
     incrementCap(userId);
     logErr(`parked media line ${lineIndex + 1} sent via relay (${entry.kind})`);
     cleanupParkedMedia(lineIndex);
   } catch (err) {
+    const definite = /sendmessage ret=/.test(String(err));
+    if (inFlightWhich && definite) {
+      setSubState(entry, inFlightWhich, "pending");
+    } else if (inFlightWhich) {
+      // Transport failure: the request may have been accepted. Treat as
+      // uncertain (accepted, counted, never resent) rather than risk a
+      // duplicate; remaining sub-requests proceed next round.
+      logErr(
+        `parked media line ${lineIndex + 1}: ${inFlightWhich} send outcome uncertain (${String(err).slice(0, 120)}); not resending`,
+      );
+      setSubState(entry, inFlightWhich, "accepted");
+      incrementCap(userId);
+      if (inFlightWhich === "media") {
+        cleanupParkedMedia(lineIndex);
+        return;
+      }
+      return;
+    }
     entry.send_attempts = (entry.send_attempts ?? 0) + 1;
     persistPendingMedia();
     if (entry.send_attempts >= 3) {
@@ -670,12 +778,100 @@ async function sendParkedMedia(entry, result) {
   }
 }
 
+// Startup reconcile (fix E): a crash between persistPendingMedia() and
+// commitOutbound(offset + 1) leaves a pending entry whose line the offset
+// has not passed. Before any parked send, verify such entries against
+// the queue: same raw-line hash means the line is already parked, so
+// commit the offset past it instead of re-parking (which previously
+// reissued keys and could pair an old upload result with a new aeskey).
+// A hash mismatch means the queue was replaced under the same line
+// number; dead-letter the stale entry rather than sending it.
+function reconcilePendingMedia() {
+  if (!MEDIA_RELAY) return;
+  let offset;
+  try {
+    offset = outboundOffset();
+  } catch {
+    return; // sendLoop fail-stops on a corrupt offset; do not guess here
+  }
+  const lines = readOutboundLines();
+  const entries = Object.values(pendingMedia).sort((a, b) => a.line_index - b.line_index);
+  for (const entry of entries) {
+    if (!entry.task_id && entry.raw_line) {
+      entry.task_id = outboundTaskId(entry.line_index, entry.raw_line);
+    }
+    if (!entry.raw_line_hash && entry.raw_line) {
+      entry.raw_line_hash = rawLineHash(entry.raw_line);
+    }
+    if (entry.line_index < offset) continue;
+    const raw = lines[entry.line_index];
+    if (raw !== undefined && entry.raw_line_hash && rawLineHash(raw) === entry.raw_line_hash) {
+      commitOutbound(entry.line_index + 1);
+      offset = entry.line_index + 1;
+      logErr(
+        `parked media line ${entry.line_index + 1} recovered at startup; offset committed without re-parking`,
+      );
+    } else {
+      deadLetterParkedMedia(entry, "parked media raw-line hash mismatch at startup; queue replaced under line");
+    }
+  }
+  persistPendingMedia();
+}
+
+// Inbound task回收 (fix E): the local downloader writes an ACK per
+// terminal download; sync-loop mirrors ACKs here and this scan deletes
+// the matching download task (which carries the aes key and signed CDN
+// params) plus the ACK itself. Tasks never ACKed are swept once past
+// expires_at + 24h grace, so key material has a bounded lifetime here
+// even if the local side never comes back.
+function processDownloadAcks() {
+  if (!MEDIA_RELAY) return;
+  let ackFiles = [];
+  try {
+    ackFiles = fs.readdirSync(downloadAcksDir).filter((f) => f.endsWith(".json"));
+  } catch { /* created at startup */ }
+  for (const name of ackFiles) {
+    const ackPath = path.join(downloadAcksDir, name);
+    let ack = null;
+    try { ack = JSON.parse(fs.readFileSync(ackPath, "utf-8")); } catch { /* delete below */ }
+    const taskId = typeof ack?.task_id === "string" && /^[\w.-]+$/.test(ack.task_id)
+      ? ack.task_id
+      : name.slice(0, -5);
+    try { fs.rmSync(path.join(downloadTasksDir, `${taskId}.json`), { force: true }); } catch { /* best effort */ }
+    try { fs.rmSync(ackPath, { force: true }); } catch { /* best effort */ }
+    logErr(`download task ${taskId} acked (${ack?.status ?? "unknown"}); remote task deleted`);
+  }
+  let taskFiles = [];
+  try {
+    taskFiles = fs.readdirSync(downloadTasksDir).filter((f) => f.endsWith(".json"));
+  } catch { /* created at startup */ }
+  const graceMs = 24 * 60 * 60 * 1000;
+  for (const name of taskFiles) {
+    const taskPath = path.join(downloadTasksDir, name);
+    let expiresAt = NaN;
+    try {
+      expiresAt = Date.parse(JSON.parse(fs.readFileSync(taskPath, "utf-8"))?.expires_at);
+    } catch { /* unparseable: fall back to mtime below */ }
+    let deadline = Number.isFinite(expiresAt) ? expiresAt + graceMs : NaN;
+    if (!Number.isFinite(deadline)) {
+      try { deadline = fs.statSync(taskPath).mtimeMs + MEDIA_RELAY_TTL_MS + graceMs; } catch { continue; }
+    }
+    if (Date.now() > deadline) {
+      try { fs.rmSync(taskPath, { force: true }); } catch { /* best effort */ }
+      logErr(`download task ${name.slice(0, -5)} swept after expiry+grace; remote task deleted`);
+    }
+  }
+}
+
 // One pass over parked entries, called every sendLoop iteration. Results
-// for lines with no pending entry are stale (already completed/expired, or
-// pending state was quarantined) and are deleted so they cannot resurrect
-// a send. Expiry only applies while no result has landed.
+// for lines with no pending entry are stale and are deleted so they
+// cannot resurrect a send; a result whose task_id does not match the
+// pending entry belongs to another generation of the line and is deleted
+// while the entry keeps waiting (fix E). At most 2 parked sends per
+// iteration so a batch of ready results cannot starve new text lines.
 async function processPendingMedia() {
   if (!MEDIA_RELAY) return;
+  processDownloadAcks();
   let resultFiles = [];
   try {
     resultFiles = fs.readdirSync(mediaResultsDir).filter((f) => /^\d+\.json$/.test(f));
@@ -688,6 +884,7 @@ async function processPendingMedia() {
     }
   }
   const entries = Object.values(pendingMedia).sort((a, b) => a.line_index - b.line_index);
+  let sends = 0;
   for (const entry of entries) {
     if (stopping) break;
     if (!pendingMedia[String(entry.line_index)]) continue; // cleaned up above
@@ -696,9 +893,18 @@ async function processPendingMedia() {
       result = JSON.parse(fs.readFileSync(mediaResultPath(entry.line_index), "utf-8"));
     } catch { /* no result yet, or a half-mirrored file: wait for next round */ }
     if (result && typeof result.downloadParam === "string" && result.downloadParam) {
+      if (result.task_id && entry.task_id && result.task_id !== entry.task_id) {
+        logErr(
+          `media relay result task_id mismatch for line ${entry.line_index + 1}; deleting result, still waiting`,
+        );
+        try { fs.rmSync(mediaResultPath(entry.line_index), { force: true }); } catch { /* best effort */ }
+        continue;
+      }
+      if (sends >= 2) break; // budget: main queue gets a turn next
+      sends += 1;
       await sendParkedMedia(entry, result);
-    } else if (Date.now() > Date.parse(entry.expires_at)) {
-      deadLetterParkedMedia(entry, "media relay expired unsent");
+    } else if (parkedExpired(entry)) {
+      deadLetterExpiredParked(entry);
     }
   }
 }
@@ -926,6 +1132,12 @@ async function sendLoop() {
         commitOutbound(offset + 1);
         continue;
       }
+      if (MEDIA_RELAY && pendingMedia[String(offset)]) {
+        // Already parked (crash window or reconcile race): the offset
+        // simply had not been committed. Never re-park/reissue keys.
+        commitOutbound(offset + 1);
+        continue;
+      }
       let result;
       try {
         result = await processOutboundLine(offset, lines[offset], out);
@@ -1028,8 +1240,9 @@ async function receiveLoop() {
       }
       // message_id comes from the server and lands in a local filename;
       // strip anything path-like before it touches the filesystem.
-      const safeMsgId =
-        String(msg.message_id ?? "unknown").replace(/[^\w.-]/g, "_").replace(/^\.+/, "_") || "unknown";
+      const safeMsgId = msg.message_id != null
+        ? String(msg.message_id).replace(/[^\w.-]/g, "_").replace(/^\.+/, "_") || "unknown"
+        : `unknown-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
       const items = msg.item_list ?? [];
       const text = items
         .filter((i) => i.type === 1)
@@ -1054,7 +1267,7 @@ async function receiveLoop() {
         // Task first, record second, cursor last (batch commit below):
         // a crash anywhere replays and dedupe + idempotent task rewrite
         // absorb it. No CDN wait in the poll loop.
-        imageTask = writeDownloadTask("image", imageItem, safeMsgId, msg);
+        imageTask = writeDownloadTask("image", imageItem, `${safeMsgId}-image`, msg);
         imageStatus = "pending_download";
         imageMeta = {
           ...(imageItem.image_item?.thumb_width ? { thumb_width: imageItem.image_item.thumb_width } : {}),
@@ -1091,7 +1304,7 @@ async function receiveLoop() {
       let fileTask = null;
       const fileItem = items.find((i) => i.type === 4);
       if (fileItem && MEDIA_RELAY) {
-        fileTask = writeDownloadTask("file", fileItem, safeMsgId, msg);
+        fileTask = writeDownloadTask("file", fileItem, `${safeMsgId}-file`, msg);
         fileStatus = "pending_download";
         fileName = String(fileItem.file_item?.file_name ?? "file.bin");
       } else if (fileItem) {
@@ -1117,11 +1330,11 @@ async function receiveLoop() {
         voice_text: voiceText,
         ...(voicePlaytime != null ? { voice_playtime_ms: voicePlaytime } : {}),
         image_path: imagePath,
-        ...(imageStatus ? { image_status: imageStatus, image_task: imageTask } : {}),
+        ...(imageStatus ? { image_status: imageStatus, image_task: imageTask, image_task_id: `${safeMsgId}-image` } : {}),
         ...(imageMeta ? { image_meta: imageMeta } : {}),
         ...(imageError ? { image_error: imageError } : {}),
         ...(filePath ? { file_path: filePath, file_name: fileName } : {}),
-        ...(fileStatus ? { file_status: fileStatus, file_task: fileTask, file_name: fileName } : {}),
+        ...(fileStatus ? { file_status: fileStatus, file_task: fileTask, file_task_id: `${safeMsgId}-file`, file_name: fileName } : {}),
         ...(fileError ? { file_error: fileError } : {}),
         raw_item_types: items.map((i) => i.type),
       });
@@ -1145,6 +1358,8 @@ async function receiveLoop() {
     }
   }
 }
+
+reconcilePendingMedia();
 
 await Promise.all([sendLoop(), receiveLoop()]);
 

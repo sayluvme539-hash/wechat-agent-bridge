@@ -18,9 +18,9 @@ export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
 export const DEFAULT_BOT_TYPE = "3"; // official default for this channel build
 
-const CHANNEL_VERSION = "0.3.0";
+const CHANNEL_VERSION = "0.3.1";
 const ILINK_APP_ID = "bot"; // package.json ilink_appid in the official plugin
-const BOT_AGENT = "wechat-agent-bridge/0.3.0";
+const BOT_AGENT = "wechat-agent-bridge/0.3.1";
 
 /** iLink-App-ClientVersion: uint32 0x00MMNNPP from semver. */
 function buildClientVersion(version) {

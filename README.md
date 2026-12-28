@@ -117,7 +117,7 @@ Outbound line (append one JSON object per reply):
 | `WECHAT_BRIDGE_CONFIRM_LOGIN` | must be `1` to run the QR login |
 | `WECHAT_BRIDGE_MEDIA_ROOTS` | colon-separated allowed roots for outbound media paths, default the working directory |
 | `WECHAT_BRIDGE_MEDIA_RELAY` | `1` enables the media relay (below); default off = direct CDN transfer |
-| `WECHAT_BRIDGE_MEDIA_RELAY_TTL_HOURS` | relay task expiry in hours, default 24 |
+| `WECHAT_BRIDGE_MEDIA_RELAY_TTL_HOURS` | relay send deadline in hours, default 24 (results arriving after it are not sent) |
 | `WECHAT_BRIDGE_QUEUE_DIR` | queue directory for the relay uploader/downloader, default `./queue` next to the script |
 
 State layout: `state/accounts/<account-id>.json` (token, mode 0600),
@@ -140,20 +140,36 @@ the CDN, via task/result files you mirror between the two (rsync works):
   keeps flowing. Run `node src/media-uploader.mjs --once` on the relay
   machine; it uploads to the CDN and writes
   `queue/media-results/<line>.json`. Mirror results back and the daemon
-  sends caption + media (a sent caption is never repeated). Tasks
-  expire after the TTL (default 24h) and are dead-lettered unsent
-  rather than bulk-delivered late.
+  sends caption + media (a sent caption is never repeated). Task,
+  pending entry and result are bound by a deterministic `task_id`
+  (hash of line index + raw line, keys derived from it), so a crash
+  between parking and offset commit re-parks with identical keys and a
+  result from the first attempt stays pairable; startup reconciles
+  pending entries against the offset before sending. The TTL
+  (default 24h) is a send deadline: a result arriving after it is
+  dead-lettered unsent rather than bulk-delivered late. Sub-requests
+  carry a persisted pending/in-flight/accepted state; an in-flight
+  sub-request found after a restart is treated as outcome-unknown and
+  not resent.
 - **Inbound:** image/file messages are recorded immediately with
-  `image_status: "pending_download"` (or `file_status`) plus a
-  `queue/download-tasks/<message-id>.json` task, before the cursor
-  advances — following text is never stuck behind a download. Run
-  `node src/media-downloader.mjs --once` on the relay machine; it
-  downloads/decrypts into `queue/media/` and writes
-  `queue/download-results/<message-id>.json` (`ready` with the local
+  `image_status: "pending_download"` (or `file_status`), a per-attachment
+  task id (`image_task_id` / `file_task_id`, so a message carrying both
+  kinds gets two tasks) and a `queue/download-tasks/<task-id>.json`
+  task, before the cursor advances — following text is never stuck
+  behind a download. Run `node src/media-downloader.mjs --once` on the
+  relay machine; it downloads/decrypts into `queue/media/` and writes
+  `queue/download-results/<task-id>.json` (`ready` with the local
   path, `retrying` with bounded backoff, or `failed` when expired /
-  attempts exhausted — ask the sender to resend). Your agent side
-  should treat `pending_download`/`failed` as "image not obtained",
-  never as seen.
+  attempts exhausted — ask the sender to resend). On a terminal state
+  it also writes `queue/download-acks/<task-id>.json`; mirror acks back
+  to the daemon host and the daemon deletes the remote task (which
+  holds the aes key and signed download params) plus the ack, and
+  sweeps un-acked tasks after TTL + 24h grace. Your agent side should
+  treat `pending_download`/`failed` as "image not obtained", never as
+  seen — and if it consumed a message while its attachment was still
+  pending, it should keep polling `queue/download-results/` for that
+  task id and notify the agent once it turns `ready`/`failed`, so a
+  late download is not silently unseen.
 
 The relay machine never needs the bot token and never runs a second
 daemon. Default off keeps direct transfer for hosts that reach the CDN.

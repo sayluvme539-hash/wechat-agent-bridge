@@ -13,13 +13,15 @@
 // Queue dir: WECHAT_BRIDGE_QUEUE_DIR, default ./queue next to this script
 // (live layout places this file in ~/workspace/wechat-bridge/).
 //
-// Bounded retries: max 5 attempts, backoff 30s/2m/10m/30m between them
+// Bounded retries: max 5 attempts, backoff 15/30/60/120s between them
 // (WECHAT_BRIDGE_DOWNLOAD_BACKOFF_MS comma list overrides, tests only).
 // Expired tasks and exhausted attempts end as status:"failed" -- the
 // hook then tells the worker the image was NOT obtained; a pending or
 // failed image must never be treated as seen. Exit code is 0 even when
 // individual downloads fail; sync-loop must never be blocked by this
-// script. Logs never print the aes key, full_url, or encrypt_query_param.
+// script. Logs/results carry structured error classes only, never the
+// aes key, full_url, or encrypt_query_param. Terminal states write an
+// ACK in queue/download-acks/ so the daemon deletes the remote task.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -38,6 +40,7 @@ const queueDir = process.env.WECHAT_BRIDGE_QUEUE_DIR
 const tasksDir = path.join(queueDir, "download-tasks");
 const resultsDir = path.join(queueDir, "download-results");
 const mediaDir = path.join(queueDir, "media");
+const acksDir = path.join(queueDir, "download-acks");
 
 const MAX_ATTEMPTS = 5;
 const BACKOFF_MS = (() => {
@@ -77,13 +80,31 @@ function writeResult(id, result) {
   );
 }
 
-/** Redact anything credential-shaped from an error before persisting it. */
-function redactError(err, task) {
-  let msg = String(err?.message ?? err).slice(0, 200);
-  for (const secret of [task?.media?.aes_key, task?.media?.full_url, task?.media?.encrypt_query_param, task?.aeskey]) {
-    if (secret) msg = msg.split(String(secret)).join("[redacted]");
-  }
-  return msg;
+/** Structured error class for logs/results (fix E): raw error text can
+ * carry signed params in prefixes that truncation-redaction misses, so
+ * only a class/code is ever persisted or printed. */
+function errorClass(err) {
+  const msg = String(err?.message ?? err);
+  const http = msg.match(/(?:download|HTTP|error|status)\s+(\d{3})/i);
+  if (http) return `http_${http[1]}`;
+  if (/abort|timeout/i.test(msg)) return "timeout";
+  if (/fetch failed/i.test(msg)) return "fetch_failed";
+  if (/too large/i.test(msg)) return "too_large";
+  if (/empty body/i.test(msg)) return "empty_body";
+  if (/aes|decrypt|padding/i.test(msg)) return "decrypt_failed";
+  if (/URL|host|protocol|redirect/i.test(msg)) return "url_rejected";
+  return "download_failed";
+}
+
+/** Terminal ACK (fix E): sync-loop mirrors queue/download-acks/ back to
+ * the daemon, which deletes the remote task (aes key + signed params)
+ * and the ACK. Contains only the task id and terminal status. */
+function writeAck(id, status) {
+  fs.mkdirSync(acksDir, { recursive: true });
+  writeFileAtomic0600(
+    path.join(acksDir, `${id}.json`),
+    JSON.stringify({ task_id: id, status, finished_at: new Date().toISOString() }, null, 2),
+  );
 }
 
 async function downloadTask(id) {
@@ -91,13 +112,27 @@ async function downloadTask(id) {
   const resultPath = path.join(resultsDir, `${id}.json`);
   const prev = readJson(resultPath);
   if (prev?.status === "ready" || prev?.status === "failed") {
-    // Final already; a leftover task (mirror race) is just removed.
+    // Final already; a leftover task (mirror race / remote not yet
+    // acked) is removed and the ACK re-asserted so the remote copy of
+    // the key-bearing task is回收 even if the first ACK was lost.
+    writeAck(id, prev.status);
     fs.rmSync(taskPath, { force: true });
     return;
   }
   const task = readJson(taskPath);
   if (!task) {
-    log(`${id}: unreadable task file, skipping`);
+    // Stable unparseable task (fix E): terminal, not an infinite skip.
+    // Quarantine the file for inspection; result + ACK close the loop.
+    writeResult(id, {
+      task_id: id,
+      status: "failed",
+      reason: "invalid_task",
+      attempts: 0,
+      failed_at: new Date().toISOString(),
+    });
+    writeAck(id, "failed");
+    try { fs.renameSync(taskPath, `${taskPath}.invalid`); } catch { /* mirror may restore it; final-result skip handles that */ }
+    log(`${id}: invalid task file, marked failed (invalid_task), quarantined`);
     return;
   }
   const attempts = prev?.status === "retrying" ? prev.attempts ?? 0 : 0;
@@ -106,11 +141,13 @@ async function downloadTask(id) {
   }
   if (task.expires_at && Date.now() > Date.parse(task.expires_at)) {
     writeResult(id, {
+      task_id: id,
       status: "failed",
       reason: "expired",
       attempts,
       failed_at: new Date().toISOString(),
     });
+    writeAck(id, "failed");
     fs.rmSync(taskPath, { force: true });
     log(`${id}: task expired, marked failed (link likely dead; ask sender to resend)`);
     return;
@@ -138,29 +175,34 @@ async function downloadTask(id) {
     fs.writeFileSync(tmp, buf, { mode: 0o600 });
     fs.renameSync(tmp, target);
     writeResult(id, {
+      task_id: id,
       status: "ready",
       path: `queue/media/${fileName}`,
       size_bytes: buf.length,
       downloaded_at: new Date().toISOString(),
     });
+    writeAck(id, "ready");
     fs.rmSync(taskPath, { force: true });
     log(`${id}: downloaded ${task.kind} (${buf.length} bytes), result ready`);
   } catch (err) {
     const nextAttempts = attempts + 1;
-    const lastError = redactError(err, task);
+    const lastError = errorClass(err);
     if (nextAttempts >= MAX_ATTEMPTS) {
       writeResult(id, {
+        task_id: id,
         status: "failed",
         reason: "download_failed",
         attempts: nextAttempts,
         last_error: lastError,
         failed_at: new Date().toISOString(),
       });
+      writeAck(id, "failed");
       fs.rmSync(taskPath, { force: true });
       log(`${id}: download failed ${nextAttempts}x, marked failed (${lastError})`);
     } else {
       const backoff = BACKOFF_MS[Math.min(nextAttempts - 1, BACKOFF_MS.length - 1)];
       writeResult(id, {
+        task_id: id,
         status: "retrying",
         attempts: nextAttempts,
         last_error: lastError,
@@ -180,6 +222,7 @@ async function main() {
   fs.mkdirSync(tasksDir, { recursive: true });
   fs.mkdirSync(resultsDir, { recursive: true });
   fs.mkdirSync(mediaDir, { recursive: true });
+  fs.mkdirSync(acksDir, { recursive: true });
   let ids = [];
   try {
     ids = fs.readdirSync(tasksDir)
@@ -191,7 +234,7 @@ async function main() {
     try {
       await downloadTask(id);
     } catch (err) {
-      log(`${id}: unexpected error, skipping (${String(err).slice(0, 160)})`);
+      log(`${id}: unexpected error, skipping (${errorClass(err)})`);
     }
   }
 }
