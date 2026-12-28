@@ -116,11 +116,47 @@ Outbound line (append one JSON object per reply):
 | `WECHAT_BRIDGE_STATE_DIR` | state directory, default `./state` |
 | `WECHAT_BRIDGE_CONFIRM_LOGIN` | must be `1` to run the QR login |
 | `WECHAT_BRIDGE_MEDIA_ROOTS` | colon-separated allowed roots for outbound media paths, default the working directory |
+| `WECHAT_BRIDGE_MEDIA_RELAY` | `1` enables the media relay (below); default off = direct CDN transfer |
+| `WECHAT_BRIDGE_MEDIA_RELAY_TTL_HOURS` | relay task expiry in hours, default 24 |
+| `WECHAT_BRIDGE_QUEUE_DIR` | queue directory for the relay uploader/downloader, default `./queue` next to the script |
 
 State layout: `state/accounts/<account-id>.json` (token, mode 0600),
 `<account-id>.sync.json` (poll cursor), `<account-id>.context-tokens.json`
 (latest per-user reply context). Queues live in `queue/` next to `state/`.
 Both directories are git-ignored — never commit them.
+
+## Media relay (hosts that cannot reach the WeChat CDN)
+
+Some hosts (e.g. overseas sandboxes) can reach the text API but not
+`novac2c.cdn.weixin.qq.com`, so direct media upload/download always fails
+there while text works. With `WECHAT_BRIDGE_MEDIA_RELAY=1` the daemon
+still owns receiving, the sync cursor, upload-url requests and sending —
+only the CDN transfer is delegated to a second machine that can reach
+the CDN, via task/result files you mirror between the two (rsync works):
+
+- **Outbound:** a media line is parked instead of blocking the queue:
+  the daemon writes `queue/media-tasks/<line>.json` (upload parameters)
+  and `queue/media-pending.json`, advances the offset, and later text
+  keeps flowing. Run `node src/media-uploader.mjs --once` on the relay
+  machine; it uploads to the CDN and writes
+  `queue/media-results/<line>.json`. Mirror results back and the daemon
+  sends caption + media (a sent caption is never repeated). Tasks
+  expire after the TTL (default 24h) and are dead-lettered unsent
+  rather than bulk-delivered late.
+- **Inbound:** image/file messages are recorded immediately with
+  `image_status: "pending_download"` (or `file_status`) plus a
+  `queue/download-tasks/<message-id>.json` task, before the cursor
+  advances — following text is never stuck behind a download. Run
+  `node src/media-downloader.mjs --once` on the relay machine; it
+  downloads/decrypts into `queue/media/` and writes
+  `queue/download-results/<message-id>.json` (`ready` with the local
+  path, `retrying` with bounded backoff, or `failed` when expired /
+  attempts exhausted — ask the sender to resend). Your agent side
+  should treat `pending_download`/`failed` as "image not obtained",
+  never as seen.
+
+The relay machine never needs the bot token and never runs a second
+daemon. Default off keeps direct transfer for hosts that reach the CDN.
 
 ## Running it as a service
 

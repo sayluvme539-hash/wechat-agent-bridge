@@ -20,10 +20,12 @@
   "main": "src/ilink-client.mjs",
   "name": "wechat-agent-bridge",
   "scripts": {
+    "download-media": "node src/media-downloader.mjs --once",
     "login": "node src/login.mjs",
     "start": "node src/bridge-daemon.mjs",
-    "test": "node --test test/smoke.test.mjs"
+    "test": "node --test test/smoke.test.mjs",
+    "upload-media": "node src/media-uploader.mjs --once"
   },
   "type": "module",
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

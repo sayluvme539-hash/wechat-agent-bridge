@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+Media relay for hosts that cannot reach the WeChat CDN, verified against
+the live deployment (both directions, including a stopped-relay test).
+
+- Outbound relay (`WECHAT_BRIDGE_MEDIA_RELAY=1`): media lines park as
+  upload tasks instead of blocking the queue; a local
+  `src/media-uploader.mjs` performs only the CDN upload, the daemon
+  sends when the result returns. Caption never repeated, TTL expiry
+  dead-letters instead of bulk-delivering stale media.
+- Inbound relay: image/file messages record `pending_download` plus a
+  download task before the cursor advances; a local
+  `src/media-downloader.mjs` downloads/decrypts with bounded retries
+  (15s/30s/60s/120s backoff, 5 attempts) and writes an explicit
+  ready/retrying/failed result — pending or failed is never reported
+  as seen.
+- Media file not yet mirrored to the daemon host now waits ~60s
+  instead of burning the 3-strike dead-letter budget in under a second.
+- Default remains direct transfer; relay is opt-in and the relay
+  machine needs no bot token and runs no second daemon.
+
 ## 0.2.0 — 2026-12-29
 
 Reliability hardening from an external code review, verified against the

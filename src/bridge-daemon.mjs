@@ -17,8 +17,11 @@
 // Media: inbound voice -> voice_item.text transcription fills text/voice_text;
 // inbound image -> CDN download + AES-128-ECB decrypt to queue/media/;
 // outbound image/file/video -> getuploadurl + encrypted CDN upload + sendmessage.
+// With WECHAT_BRIDGE_MEDIA_RELAY=1 (2026-12-29, fix C) the CDN upload step is
+// delegated to a local uploader (media-uploader.mjs) because the sandbox
+// daemon cannot reach the WeChat CDN; this daemon stays the sole sender.
 // Outbound voice is NOT supported (no SILK encoder; official package has no
-// voice-send path either). 
+// voice-send path either).
 //
 // Two concurrent loops in one process:
 //   - sendLoop()    : every 1s, drains outbound.jsonl and sends (sole owner
@@ -33,10 +36,12 @@ import path from "node:path";
 
 import {
   DEFAULT_BASE_URL,
+  aesEcbPaddedSize,
   downloadImageBuffer,
   downloadFileBuffer,
   getConfig,
   getUpdates,
+  getUploadUrl,
   loadAccount,
   loadContextToken,
   loadSyncBuf,
@@ -66,6 +71,22 @@ const deadLetterPath = path.join(queueDir, "dead-letter.jsonl");
 const progressPath = path.join(queueDir, "outbound-progress.json");
 const replyCapPath = path.join(queueDir, "reply-cap.json");
 const mediaDir = path.join(queueDir, "media");
+const mediaTasksDir = path.join(queueDir, "media-tasks");
+const mediaResultsDir = path.join(queueDir, "media-results");
+const mediaPendingPath = path.join(queueDir, "media-pending.json");
+const downloadTasksDir = path.join(queueDir, "download-tasks");
+// Media upload relay (2026-12-29, fix C), opt-in: some hosts cannot
+// reach novac2c.cdn.weixin.qq.com (DNS resolves to mainland IPs, connect
+// times out), so direct outbound media upload always fails there while the
+// text API works. In relay mode this daemon still owns getUploadUrl and
+// sendmessage; only the CDN PUT is delegated to a local uploader via task /
+// result files mirrored by sync-loop. Default off keeps direct upload for
+// deployments whose host can reach the CDN.
+const MEDIA_RELAY = process.env.WECHAT_BRIDGE_MEDIA_RELAY === "1";
+const MEDIA_RELAY_TTL_MS = (() => {
+  const hours = Number(process.env.WECHAT_BRIDGE_MEDIA_RELAY_TTL_HOURS);
+  return (Number.isFinite(hours) && hours > 0 ? hours : 24) * 60 * 60 * 1000;
+})();
 
 const accountId = process.env.WECHAT_BRIDGE_ACCOUNT_ID;
 const account = accountId ? loadAccount(stateDir, accountId) : null;
@@ -78,6 +99,11 @@ const token = account.token;
 
 fs.mkdirSync(queueDir, { recursive: true });
 fs.mkdirSync(mediaDir, { recursive: true });
+if (MEDIA_RELAY) {
+  fs.mkdirSync(mediaTasksDir, { recursive: true });
+  fs.mkdirSync(mediaResultsDir, { recursive: true });
+  fs.mkdirSync(downloadTasksDir, { recursive: true });
+}
 
 /** Sniff an image container from magic bytes (decrypted CDN payload). */
 function sniffImageExt(buf) {
@@ -86,6 +112,41 @@ function sniffImageExt(buf) {
   if (buf.length >= 6 && buf.toString("ascii", 0, 3) === "GIF") return "gif";
   if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return "webp";
   return "jpg"; // WeChat images are JPEG in practice; keep a viewable extension
+}
+
+// Inbound download relay (2026-12-29, fix D): in relay mode the sandbox
+// daemon cannot reach the CDN, so inbound image/file items are NOT
+// downloaded inline (that also stalled the poll loop and every message
+// behind the image). Instead the download task is persisted atomically
+// BEFORE the inbound record is appended and before the cursor advances;
+// sync-loop mirrors tasks to the local VM, media-downloader.mjs fetches
+// and decrypts there, and the hook resolves readiness from
+// queue/download-results/<message_id>.json. Task files carry the aes key
+// and signed CDN params: 0600, deleted by the downloader on completion.
+function writeDownloadTask(kind, item, safeMsgId, msg) {
+  const inner = kind === "image" ? item.image_item : item.file_item;
+  const mediaSrc = inner?.media ?? {};
+  const media = {};
+  for (const field of ["full_url", "encrypt_query_param", "aes_key"]) {
+    if (mediaSrc[field] != null) media[field] = mediaSrc[field];
+  }
+  const now = Date.now();
+  const task = {
+    message_id: msg.message_id,
+    kind,
+    media,
+    ...(inner?.aeskey ? { aeskey: inner.aeskey } : {}),
+    ...(kind === "file" ? { file_name: String(inner?.file_name ?? "file.bin") } : {}),
+    ...(inner?.thumb_width ? { thumb_width: inner.thumb_width } : {}),
+    ...(inner?.thumb_height ? { thumb_height: inner.thumb_height } : {}),
+    ...(inner?.mid_size ? { mid_size: inner.mid_size } : {}),
+    ...(inner?.file_size ? { file_size: inner.file_size } : {}),
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + MEDIA_RELAY_TTL_MS).toISOString(),
+  };
+  // Idempotent on replay: same message_id overwrites the same task file.
+  writeFileAtomic0600(path.join(downloadTasksDir, `${safeMsgId}.json`), JSON.stringify(task, null, 2));
+  return `queue/download-tasks/${safeMsgId}.json`;
 }
 
 function appendInbound(record) {
@@ -410,6 +471,238 @@ function checkMediaPath(rawPath) {
   return { filePath: real };
 }
 
+
+// ---------------------------------------------------------------------------
+// Media upload relay (2026-12-29, fix C). A parked media line has already
+// advanced the outbound offset, so later text lines are never blocked behind
+// a local uploader that may be frozen/asleep. Caption and media are held
+// together and sent only once the upload result lands; the reply cap is
+// checked for the whole line at park time but counted only on actual
+// successful sub-request sends. Parked entries expire (default 24h): an
+// expired entry with no upload result is dead-lettered unsent instead of
+// bulk-resending stale media when the local side wakes up. Task files carry
+// the per-file aeskey and signed upload params, so they are 0600 and are
+// deleted together with the result on completion/expiry/dead-letter.
+// ---------------------------------------------------------------------------
+const MEDIA_KIND_BY_FIELD = { image_path: "image", file_path: "file", video_path: "video" };
+const MEDIA_TYPE_BY_KIND = { image: 1, video: 2, file: 3 };
+
+const pendingMedia = (() => {
+  const loaded = loadJsonState(mediaPendingPath, "media-pending");
+  const state = {};
+  if (loaded && typeof loaded === "object" && !Array.isArray(loaded)) {
+    for (const [key, entry] of Object.entries(loaded)) {
+      if (entry && typeof entry === "object" && Number.isFinite(entry.line_index)) {
+        state[key] = entry;
+      }
+    }
+  }
+  return state;
+})();
+
+function persistPendingMedia() {
+  writeFileAtomic0600(mediaPendingPath, JSON.stringify(pendingMedia, null, 2));
+}
+
+function mediaTaskPath(lineIndex) {
+  return path.join(mediaTasksDir, `${lineIndex}.json`);
+}
+function mediaResultPath(lineIndex) {
+  return path.join(mediaResultsDir, `${lineIndex}.json`);
+}
+
+function cleanupParkedMedia(lineIndex) {
+  delete pendingMedia[String(lineIndex)];
+  persistPendingMedia();
+  try { fs.rmSync(mediaTaskPath(lineIndex), { force: true }); } catch { /* sync mirror cleans up */ }
+  try { fs.rmSync(mediaResultPath(lineIndex), { force: true }); } catch { /* sync mirror cleans up */ }
+}
+
+function deadLetterParkedMedia(entry, reason) {
+  logErr(`parked media line ${entry.line_index + 1} dead-lettered: ${reason}`);
+  appendDeadLetter(entry.line_index, entry.raw_line, reason);
+  cleanupParkedMedia(entry.line_index);
+}
+
+// Park one media line: ask the API for upload params here (the bot token
+// never leaves this daemon), hand the CDN upload to the local uploader via
+// a task file, and record the pending entry. Throws on getUploadUrl failure
+// so the caller uses the normal progress/3-strike retry path and the line
+// is not parked half-way.
+async function parkMediaLine(offset, rawLine, out, mediaField, filePath) {
+  const kind = MEDIA_KIND_BY_FIELD[mediaField];
+  const plaintext = fs.readFileSync(filePath);
+  const rawsize = plaintext.length;
+  const rawfilemd5 = crypto.createHash("md5").update(plaintext).digest("hex");
+  const filesize = aesEcbPaddedSize(rawsize);
+  const filekey = crypto.randomBytes(16).toString("hex");
+  const aeskeyHex = crypto.randomBytes(16).toString("hex");
+  const resp = await getUploadUrl({
+    baseUrl,
+    token,
+    filekey,
+    mediaType: MEDIA_TYPE_BY_KIND[kind],
+    toUserId: out.to_user_id,
+    rawsize,
+    rawfilemd5,
+    filesize,
+    noNeedThumb: true,
+    aeskeyHex,
+  });
+  if (!resp?.upload_full_url && !resp?.upload_param) {
+    throw new Error(
+      `getuploadurl returned no upload URL (ret=${resp?.ret ?? "none"} errcode=${resp?.errcode ?? "none"})`,
+    );
+  }
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + MEDIA_RELAY_TTL_MS).toISOString();
+  const task = {
+    line_index: offset,
+    kind,
+    media_type: MEDIA_TYPE_BY_KIND[kind],
+    file_path: filePath,
+    filekey,
+    aeskeyHex,
+    rawsize,
+    rawfilemd5,
+    filesize,
+    upload_full_url: resp.upload_full_url ?? null,
+    upload_param: resp.upload_param ?? null,
+    to_user_id: out.to_user_id,
+    caption: out.text ?? null,
+    created_at: createdAt,
+    expires_at: expiresAt,
+  };
+  writeFileAtomic0600(mediaTaskPath(offset), JSON.stringify(task, null, 2));
+  pendingMedia[String(offset)] = {
+    line_index: offset,
+    to_user_id: out.to_user_id,
+    kind,
+    file_path: filePath,
+    caption: out.text ?? null,
+    raw_line: rawLine,
+    created_at: createdAt,
+    expires_at: expiresAt,
+    send_attempts: 0,
+    caption_sent: false,
+  };
+  persistPendingMedia();
+  logErr(`outbound line ${offset + 1} parked for media relay (${kind}, expires ${expiresAt})`);
+}
+
+// Send one parked entry whose upload result has landed. Returns nothing;
+// failures bump send_attempts and dead-letter on the third strike. The
+// caption_sent flag is persisted before the media send so a retry (or a
+// restart) never repeats the caption.
+async function sendParkedMedia(entry, result) {
+  const lineIndex = entry.line_index;
+  const userId = entry.to_user_id;
+  let task;
+  try {
+    task = JSON.parse(fs.readFileSync(mediaTaskPath(lineIndex), "utf-8"));
+  } catch {
+    // Without the task file the aeskey is gone and the uploaded blob is
+    // undecryptable for the recipient; there is nothing retryable here.
+    deadLetterParkedMedia(entry, "media relay task file missing; uploaded media unusable");
+    return;
+  }
+  const contextToken = loadContextToken(stateDir, accountId, userId);
+  try {
+    if (entry.caption && !entry.caption_sent) {
+      if (stopping) return;
+      if (capCount(userId) >= REPLY_CAP_SUBREQUESTS) {
+        deadLetterParkedMedia(entry, "reply cap reached before caption; dropping parked media");
+        return;
+      }
+      await sendTextMessage({
+        baseUrl,
+        token,
+        toUserId: userId,
+        text: entry.caption,
+        contextToken,
+        clientId: stableClientId(lineIndex, entry.raw_line, "caption"),
+      });
+      incrementCap(userId);
+      entry.caption_sent = true;
+      persistPendingMedia();
+    }
+    if (stopping) return;
+    if (capCount(userId) >= REPLY_CAP_SUBREQUESTS) {
+      deadLetterParkedMedia(
+        entry,
+        entry.caption_sent
+          ? "reply cap reached after caption sent; parked media remainder dropped"
+          : "reply cap reached before media; dropping parked media",
+      );
+      return;
+    }
+    const uploaded = {
+      downloadEncryptedQueryParam: result.downloadParam,
+      aeskeyHex: task.aeskeyHex,
+      fileSize: task.rawsize,
+      fileSizeCiphertext: task.filesize,
+    };
+    const mediaClientId = stableClientId(lineIndex, entry.raw_line, "media");
+    if (entry.kind === "image") {
+      await sendImageMessage({ baseUrl, token, toUserId: userId, text: "", uploaded, contextToken, clientId: mediaClientId });
+    } else if (entry.kind === "file") {
+      await sendFileMessage({
+        baseUrl, token, toUserId: userId, text: "",
+        fileName: path.basename(entry.file_path), uploaded, contextToken, clientId: mediaClientId,
+      });
+    } else {
+      await sendVideoMessage({ baseUrl, token, toUserId: userId, text: "", uploaded, contextToken, clientId: mediaClientId });
+    }
+    incrementCap(userId);
+    logErr(`parked media line ${lineIndex + 1} sent via relay (${entry.kind})`);
+    cleanupParkedMedia(lineIndex);
+  } catch (err) {
+    entry.send_attempts = (entry.send_attempts ?? 0) + 1;
+    persistPendingMedia();
+    if (entry.send_attempts >= 3) {
+      deadLetterParkedMedia(entry, `send failed 3x: ${String(err).slice(0, 200)}`);
+    } else {
+      logErr(
+        `parked media send failed (attempt ${entry.send_attempts}), will retry line ${lineIndex + 1}: ${String(err)}`,
+      );
+    }
+  }
+}
+
+// One pass over parked entries, called every sendLoop iteration. Results
+// for lines with no pending entry are stale (already completed/expired, or
+// pending state was quarantined) and are deleted so they cannot resurrect
+// a send. Expiry only applies while no result has landed.
+async function processPendingMedia() {
+  if (!MEDIA_RELAY) return;
+  let resultFiles = [];
+  try {
+    resultFiles = fs.readdirSync(mediaResultsDir).filter((f) => /^\d+\.json$/.test(f));
+  } catch { /* dir created at startup; a missing dir just means no results */ }
+  for (const name of resultFiles) {
+    const lineIndex = parseInt(name, 10);
+    if (!pendingMedia[String(lineIndex)]) {
+      logErr(`media relay result for unknown line ${lineIndex + 1}; deleting`);
+      try { fs.rmSync(path.join(mediaResultsDir, name), { force: true }); } catch { /* best effort */ }
+    }
+  }
+  const entries = Object.values(pendingMedia).sort((a, b) => a.line_index - b.line_index);
+  for (const entry of entries) {
+    if (stopping) break;
+    if (!pendingMedia[String(entry.line_index)]) continue; // cleaned up above
+    let result = null;
+    try {
+      result = JSON.parse(fs.readFileSync(mediaResultPath(entry.line_index), "utf-8"));
+    } catch { /* no result yet, or a half-mirrored file: wait for next round */ }
+    if (result && typeof result.downloadParam === "string" && result.downloadParam) {
+      await sendParkedMedia(entry, result);
+    } else if (Date.now() > Date.parse(entry.expires_at)) {
+      deadLetterParkedMedia(entry, "media relay expired unsent");
+    }
+  }
+}
+
 async function startTyping(userId, contextToken) {
   try {
     const cfg = await getConfig({ baseUrl, token, ilinkUserId: userId, contextToken });
@@ -504,6 +797,23 @@ async function processOutboundLine(offset, rawLine, out) {
         clientId: stableClientId(offset, rawLine, "text"),
       });
       incrementCap(userId);
+    } else if (MEDIA_RELAY) {
+      // Relay mode (fix C): hold caption+media together and park the line.
+      // The whole line must fit the remaining reply cap before parking --
+      // counting happens later, on actual sends -- otherwise it would sit
+      // parked only to be dropped after the upload. getUploadUrl failure
+      // throws into the shared progress/3-strike path below, unparked.
+      const needed = (out.text && !progress.caption_sent ? 1 : 0) + 1;
+      if (capCount(userId) + needed > REPLY_CAP_SUBREQUESTS) {
+        return deadLetterAndAdvance(
+          `reply cap would be exceeded by parked media (${needed} sub-requests needed); dropping line`,
+        );
+      }
+      if (stopping) return "stopped";
+      await parkMediaLine(offset, rawLine, out, mediaField, filePath);
+      clearProgress(offset);
+      commitOutbound(offset + 1);
+      return "advance";
     } else {
       // Caption first, as its own sub-request, so its acceptance can be
       // persisted before the media send is attempted.
@@ -570,6 +880,7 @@ async function sendLoop() {
   let offsetErrorLogged = "";
   while (!stopping) {
     refreshTyping();
+    await processPendingMedia();
     const lines = readOutboundLines();
     let offset;
     try {
@@ -620,18 +931,23 @@ async function sendLoop() {
         result = await processOutboundLine(offset, lines[offset], out);
       } catch (err) {
         // checkMediaPath retryable errors land here (file not mirrored
-        // yet); count them like send failures via the progress file.
+        // yet). The mirror push can lag the outbound line by seconds, so
+        // a missing media file waits ~5s x 12 instead of burning the
+        // 3-strike budget in under a second (2026-12-29 acceptance race).
         const progress = loadProgress(offset);
         progress.attempts += 1;
         saveProgress(progress);
-        if (progress.attempts >= 3) {
-          logErr(`outbound line ${offset + 1} dead-lettered after 3 attempts: ${String(err)}`);
-          appendDeadLetter(offset, lines[offset], `send failed 3x: ${String(err).slice(0, 200)}`);
+        const fileMissing = String(err).includes("media file not found");
+        const maxAttempts = fileMissing ? 12 : 3;
+        if (progress.attempts >= maxAttempts) {
+          logErr(`outbound line ${offset + 1} dead-lettered after ${maxAttempts} attempts: ${String(err)}`);
+          appendDeadLetter(offset, lines[offset], `send failed ${maxAttempts}x: ${String(err).slice(0, 200)}`);
           clearProgress(offset);
           commitOutbound(offset + 1);
           continue;
         }
         logErr(`send failed (attempt ${progress.attempts}), will retry outbound line ${offset + 1}: ${String(err)}`);
+        if (fileMissing) await new Promise((r) => setTimeout(r, 5000));
         break;
       }
       if (result === "retry" || result === "stopped") break;
@@ -731,8 +1047,22 @@ async function receiveLoop() {
       let imagePath = null;
       let imageMeta = null;
       let imageError = null;
+      let imageStatus = null;
+      let imageTask = null;
       const imageItem = items.find((i) => i.type === 2);
-      if (imageItem) {
+      if (imageItem && MEDIA_RELAY) {
+        // Task first, record second, cursor last (batch commit below):
+        // a crash anywhere replays and dedupe + idempotent task rewrite
+        // absorb it. No CDN wait in the poll loop.
+        imageTask = writeDownloadTask("image", imageItem, safeMsgId, msg);
+        imageStatus = "pending_download";
+        imageMeta = {
+          ...(imageItem.image_item?.thumb_width ? { thumb_width: imageItem.image_item.thumb_width } : {}),
+          ...(imageItem.image_item?.thumb_height ? { thumb_height: imageItem.image_item.thumb_height } : {}),
+          ...(imageItem.image_item?.mid_size ? { mid_size: imageItem.image_item.mid_size } : {}),
+        };
+        if (!Object.keys(imageMeta).length) imageMeta = null;
+      } else if (imageItem) {
         try {
           const buf = await downloadImageBuffer({ imageItem: imageItem.image_item });
           const ext = sniffImageExt(buf);
@@ -757,8 +1087,14 @@ async function receiveLoop() {
       let filePath = null;
       let fileName = null;
       let fileError = null;
+      let fileStatus = null;
+      let fileTask = null;
       const fileItem = items.find((i) => i.type === 4);
-      if (fileItem) {
+      if (fileItem && MEDIA_RELAY) {
+        fileTask = writeDownloadTask("file", fileItem, safeMsgId, msg);
+        fileStatus = "pending_download";
+        fileName = String(fileItem.file_item?.file_name ?? "file.bin");
+      } else if (fileItem) {
         try {
           const buf = await downloadFileBuffer({ fileItem: fileItem.file_item });
           const rawName = String(fileItem.file_item?.file_name ?? "file.bin");
@@ -781,9 +1117,11 @@ async function receiveLoop() {
         voice_text: voiceText,
         ...(voicePlaytime != null ? { voice_playtime_ms: voicePlaytime } : {}),
         image_path: imagePath,
+        ...(imageStatus ? { image_status: imageStatus, image_task: imageTask } : {}),
         ...(imageMeta ? { image_meta: imageMeta } : {}),
         ...(imageError ? { image_error: imageError } : {}),
         ...(filePath ? { file_path: filePath, file_name: fileName } : {}),
+        ...(fileStatus ? { file_status: fileStatus, file_task: fileTask, file_name: fileName } : {}),
         ...(fileError ? { file_error: fileError } : {}),
         raw_item_types: items.map((i) => i.type),
       });
