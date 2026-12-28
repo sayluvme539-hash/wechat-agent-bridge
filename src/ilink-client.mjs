@@ -18,9 +18,9 @@ export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
 export const DEFAULT_BOT_TYPE = "3"; // official default for this channel build
 
-const CHANNEL_VERSION = "0.1.0";
+const CHANNEL_VERSION = "0.2.0";
 const ILINK_APP_ID = "bot"; // package.json ilink_appid in the official plugin
-const BOT_AGENT = "wechat-agent-bridge/0.1.0";
+const BOT_AGENT = "wechat-agent-bridge/0.2.0";
 
 /** iLink-App-ClientVersion: uint32 0x00MMNNPP from semver. */
 function buildClientVersion(version) {
@@ -33,7 +33,7 @@ function buildBaseInfo() {
   return { channel_version: CHANNEL_VERSION, bot_agent: BOT_AGENT };
 }
 
-/** X-WECHAT-UIN: random uint32 -> decimal string -> base64 (official implementation). */
+/** X-WECHAT-UIN: random uint32 -> decimal string -> base64 (official impl). */
 function randomWechatUin() {
   const uint32 = crypto.randomBytes(4).readUInt32BE(0);
   return Buffer.from(String(uint32), "utf-8").toString("base64");
@@ -69,7 +69,10 @@ async function apiPost({ baseUrl, endpoint, body, token, timeoutMs }) {
       ...(controller ? { signal: controller.signal } : {}),
     });
     const text = await res.text();
-    if (!res.ok) throw new Error(`POST ${endpoint} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
+    // Log redaction (2026-12-29, fix B): error bodies/errmsg are never
+    // echoed into logs (they could carry echoed credentials/session data);
+    // endpoint path only, no query string (login qrcode lives there).
+    if (!res.ok) throw new Error(`POST ${endpoint.split("?")[0]} -> HTTP ${res.status}`);
     return JSON.parse(text);
   } finally {
     if (timer) clearTimeout(timer);
@@ -87,7 +90,7 @@ async function apiGet({ baseUrl, endpoint, timeoutMs }) {
       ...(controller ? { signal: controller.signal } : {}),
     });
     const text = await res.text();
-    if (!res.ok) throw new Error(`GET ${endpoint} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
+    if (!res.ok) throw new Error(`GET ${endpoint.split("?")[0]} -> HTTP ${res.status}`);
     return JSON.parse(text);
   } finally {
     if (timer) clearTimeout(timer);
@@ -161,7 +164,7 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf = "", timeoutMs
  * the inbound message being replied to (per-conversation, refreshed by every
  * inbound message; persist the latest one per user).
  */
-export async function sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId } = {}) {
+export async function sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId, clientId } = {}) {
   const resp = await apiPost({
     baseUrl,
     endpoint: "ilink/bot/sendmessage",
@@ -169,7 +172,10 @@ export async function sendTextMessage({ baseUrl, token, toUserId, text, contextT
       msg: {
         from_user_id: "",
         to_user_id: toUserId,
-        client_id: `wechat-agent-bridge-${crypto.randomUUID()}`,
+        // Caller may pass a stable clientId for correlation across
+        // retries (2026-12-29, fix B); server-side dedup on it is
+        // unverified and not relied on. Default stays random.
+        client_id: clientId || `wechat-agent-bridge-${crypto.randomUUID()}`,
         message_type: 2, // BOT
         message_state: 2, // FINISH
         item_list: [{ type: 1, text_item: { text } }], // 1 = TEXT
@@ -180,13 +186,15 @@ export async function sendTextMessage({ baseUrl, token, toUserId, text, contextT
     token,
     timeoutMs: 15_000,
   });
-  if (resp.ret && resp.ret !== 0) throw new Error(`sendmessage ret=${resp.ret} errmsg=${resp.errmsg ?? ""}`);
+  // Official send path checks ret only (not errcode); error carries
+  // codes only, never the raw errmsg (2026-12-29, fix B).
+  if (resp.ret && resp.ret !== 0) throw new Error(`sendmessage ret=${resp.ret} errcode=${resp.errcode ?? 0}`);
   return resp;
 }
 
 // ---------------------------------------------------------------------------
 // Media (images): CDN upload/download with AES-128-ECB.
-// Ported from the official plugin package (src/cdn/{aes-ecb,cdn-url,cdn-upload,upload}.ts
+// Ported from the official package (src/cdn/{aes-ecb,cdn-url,cdn-upload,upload}.ts
 // and src/messaging/send.ts). Keys are never logged; only file paths / sizes
 // are returned to callers.
 // ---------------------------------------------------------------------------
@@ -211,7 +219,7 @@ export function aesEcbPaddedSize(plaintextSize) {
 /**
  * Parse a CDNMedia.aes_key (base64) into raw 16 bytes. Two encodings occur:
  * base64(raw 16 bytes), or base64(32-char hex string) -> hex-decode.
- * Throws on any other shape. Follows the the official parseAesKey behaviour.
+ * Throws on any other shape. Mirrors official pic-decrypt.ts parseAesKey.
  */
 export function parseAesKey(aesKeyBase64) {
   const decoded = Buffer.from(aesKeyBase64, "base64");
@@ -222,7 +230,7 @@ export function parseAesKey(aesKeyBase64) {
   throw new Error(`aes_key must decode to 16 raw bytes or 32-char hex string, got ${decoded.length} bytes`);
 }
 
-/** CDN download URL from encrypt_query_param (official fallback). */
+/** CDN download URL from encrypt_query_param (official fallback, enabled). */
 export function buildCdnDownloadUrl(encryptQueryParam, cdnBaseUrl = CDN_BASE_URL) {
   return `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(encryptQueryParam)}`;
 }
@@ -233,12 +241,104 @@ export function buildCdnDownloadUrl(encryptQueryParam, cdnBaseUrl = CDN_BASE_URL
  * image_item.aeskey hex preferred). Returns the plaintext Buffer.
  * With no aes key the CDN bytes are returned as-is (plain download path).
  */
-export async function downloadImageBuffer({ imageItem, cdnBaseUrl = CDN_BASE_URL } = {}) {
+// CDN URL restriction (2026-12-29, fix B): the official package fetches
+// server-provided full_url/upload URLs as-is. We tighten moderately: https
+// only, hostname under .qq.com (official CDN novac2c.cdn.weixin.qq.com
+// included), no IP literals, redirects followed manually (max 3) with
+// every hop re-validated. WECHAT_BRIDGE_CDN_ALLOW_ORIGINS (comma-separated
+// exact origins) exists only so fake-server tests can use 127.0.0.1; it
+// must stay unset in deployment.
+function cdnAllowOrigins(allowOrigins) {
+  if (allowOrigins) return allowOrigins;
+  return (process.env.WECHAT_BRIDGE_CDN_ALLOW_ORIGINS || "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+export function assertCdnUrl(urlString, { allowOrigins } = {}) {
+  let url;
+  try {
+    url = new URL(urlString);
+  } catch {
+    const err = new Error("CDN URL rejected: unparseable");
+    err.code = "CDN_URL_REJECTED";
+    throw err;
+  }
+  if (cdnAllowOrigins(allowOrigins).includes(url.origin)) return url;
+  const host = url.hostname.toLowerCase();
+  const isIpLiteral = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
+  if (url.protocol !== "https:" || isIpLiteral || !host.endsWith(".qq.com")) {
+    const err = new Error(`CDN URL rejected: ${url.protocol}//${host}`);
+    err.code = "CDN_URL_REJECTED";
+    throw err;
+  }
+  return url;
+}
+
+async function fetchCdn(urlString, init = {}, { allowOrigins } = {}) {
+  let url = assertCdnUrl(urlString, { allowOrigins });
+  let method = init.method || "GET";
+  let body = init.body;
+  for (let hop = 0; hop <= 3; hop++) {
+    const res = await fetch(url, { ...init, method, body, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    const location = res.headers.get("location");
+    if (!location || hop === 3) return res;
+    url = assertCdnUrl(new URL(location, url).toString(), { allowOrigins });
+    if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+      method = "GET";
+      body = undefined;
+    }
+    try { await res.body?.cancel(); } catch { /* redirect body discarded */ }
+  }
+  throw new Error("CDN fetch: too many redirects");
+}
+
+// Inbound media limits (2026-12-29, fix A): the receive loop now commits
+// the sync cursor only after the whole batch is on disk, so one stalled or
+// unbounded download would hold up every message behind it. Cap both the
+// wall-clock time and the streamed byte count (Content-Length alone is not
+// trusted; the running total is what aborts).
+export const INBOUND_IMAGE_MAX_BYTES = 32 * 1024 * 1024;
+export const INBOUND_FILE_MAX_BYTES = 100 * 1024 * 1024;
+export const INBOUND_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+export async function downloadImageBuffer({
+  imageItem,
+  cdnBaseUrl = CDN_BASE_URL,
+  timeoutMs = INBOUND_DOWNLOAD_TIMEOUT_MS,
+  maxBytes = INBOUND_IMAGE_MAX_BYTES,
+  allowOrigins,
+} = {}) {
   const media = imageItem?.media ?? {};
   const url = media.full_url || buildCdnDownloadUrl(media.encrypt_query_param ?? "", cdnBaseUrl);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`CDN download ${res.status} ${res.statusText}`);
-  const encrypted = Buffer.from(await res.arrayBuffer());
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let encrypted;
+  try {
+    const res = await fetchCdn(url, { signal: controller.signal }, { allowOrigins });
+    if (!res.ok) throw new Error(`CDN download ${res.status} ${res.statusText}`);
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`CDN download too large: content-length ${declared} > ${maxBytes}`);
+    }
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of res.body) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        controller.abort();
+        throw new Error(`CDN download too large: exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(chunk);
+    }
+    encrypted = Buffer.concat(chunks);
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error(`CDN download aborted (timeout ${timeoutMs}ms or size limit ${maxBytes})`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const aesKeyBase64 = imageItem?.aeskey
     ? Buffer.from(imageItem.aeskey, "hex").toString("base64")
     : media.aes_key;
@@ -251,8 +351,14 @@ export async function downloadImageBuffer({ imageItem, cdnBaseUrl = CDN_BASE_URL
  * file_item carries the same media shape as image_item
  * (media.{encrypt_query_param, aes_key, full_url}) plus file_name.
  */
-export async function downloadFileBuffer({ fileItem, cdnBaseUrl = CDN_BASE_URL } = {}) {
-  return downloadImageBuffer({ imageItem: fileItem, cdnBaseUrl });
+export async function downloadFileBuffer({
+  fileItem,
+  cdnBaseUrl = CDN_BASE_URL,
+  timeoutMs = INBOUND_DOWNLOAD_TIMEOUT_MS,
+  maxBytes = INBOUND_FILE_MAX_BYTES,
+  allowOrigins,
+} = {}) {
+  return downloadImageBuffer({ imageItem: fileItem, cdnBaseUrl, timeoutMs, maxBytes, allowOrigins });
 }
 
 /** Get a pre-signed CDN upload URL for a file (ilink/bot/getuploadurl). */
@@ -279,9 +385,9 @@ export async function getUploadUrl({ baseUrl, token, filekey, mediaType, toUserI
  * Upload one buffer to the Weixin CDN, AES-128-ECB encrypted.
  * Returns the download encrypted_query_param from the x-encrypted-param
  * response header. Retries up to 3 times on server (5xx) errors; 4xx aborts.
- * Follows the the official uploadBufferToCdn behaviour.
+ * Mirrors official cdn-upload.ts uploadBufferToCdn.
  */
-export async function uploadBufferToCdn({ buf, uploadFullUrl, uploadParam, filekey, aeskey, cdnBaseUrl = CDN_BASE_URL } = {}) {
+export async function uploadBufferToCdn({ buf, uploadFullUrl, uploadParam, filekey, aeskey, cdnBaseUrl = CDN_BASE_URL, allowOrigins } = {}) {
   const ciphertext = encryptAesEcb(buf, aeskey);
   let cdnUrl;
   if (uploadFullUrl?.trim()) {
@@ -294,13 +400,13 @@ export async function uploadBufferToCdn({ buf, uploadFullUrl, uploadParam, filek
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const res = await fetch(cdnUrl, {
+      const res = await fetchCdn(cdnUrl, {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream" },
         body: new Uint8Array(ciphertext),
-      });
+      }, { allowOrigins });
       if (res.status >= 400 && res.status < 500) {
-        throw new Error(`CDN upload client error ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        throw new Error(`CDN upload client error ${res.status}`);
       }
       if (res.status !== 200) throw new Error(`CDN upload server error ${res.status}`);
       const downloadParam = res.headers.get("x-encrypted-param");
@@ -308,6 +414,7 @@ export async function uploadBufferToCdn({ buf, uploadFullUrl, uploadParam, filek
       return { downloadParam };
     } catch (err) {
       lastError = err;
+      if (err?.code === "CDN_URL_REJECTED") throw err; // a rejected URL will not become valid on retry
       if (err instanceof Error && err.message.includes("client error")) throw err;
       if (attempt === 3) throw lastError;
     }
@@ -318,7 +425,7 @@ export async function uploadBufferToCdn({ buf, uploadFullUrl, uploadParam, filek
 /**
  * Upload a local image file to the Weixin CDN (media_type IMAGE = 1).
  * Returns { filekey, downloadEncryptedQueryParam, aeskeyHex, fileSize,
- * fileSizeCiphertext }. Follows the the official uploadFileToWeixin behaviour.
+ * fileSizeCiphertext }. Mirrors official cdn/upload.ts uploadFileToWeixin.
  */
 export async function uploadImageToCdn({ baseUrl, token, toUserId, filePath, cdnBaseUrl = CDN_BASE_URL } = {}) {
   const plaintext = fs.readFileSync(filePath);
@@ -357,7 +464,7 @@ export async function uploadImageToCdn({ baseUrl, token, toUserId, filePath, cdn
 }
 
 /** Send one MessageItem (text, image, ...) as its own sendmessage request. */
-async function sendMessageItem({ baseUrl, token, toUserId, item, contextToken, runId } = {}) {
+async function sendMessageItem({ baseUrl, token, toUserId, item, contextToken, runId, clientId } = {}) {
   const resp = await apiPost({
     baseUrl,
     endpoint: "ilink/bot/sendmessage",
@@ -365,7 +472,7 @@ async function sendMessageItem({ baseUrl, token, toUserId, item, contextToken, r
       msg: {
         from_user_id: "",
         to_user_id: toUserId,
-        client_id: `wechat-agent-bridge-${crypto.randomUUID()}`,
+        client_id: clientId || `wechat-agent-bridge-${crypto.randomUUID()}`,
         message_type: 2, // BOT
         message_state: 2, // FINISH
         item_list: [item],
@@ -376,19 +483,21 @@ async function sendMessageItem({ baseUrl, token, toUserId, item, contextToken, r
     token,
     timeoutMs: 15_000,
   });
-  if (resp.ret && resp.ret !== 0) throw new Error(`sendmessage ret=${resp.ret} errmsg=${resp.errmsg ?? ""}`);
+  // Official send path checks ret only (not errcode); error carries
+  // codes only, never the raw errmsg (2026-12-29, fix B).
+  if (resp.ret && resp.ret !== 0) throw new Error(`sendmessage ret=${resp.ret} errcode=${resp.errcode ?? 0}`);
   return resp;
 }
 
 /**
  * Send an image message using a previously uploaded file. If text is given it
  * is sent first as a separate TEXT item (official sendMediaItems behaviour).
- * aes_key is base64 of the hex-string form of the key (the official send implementation does
+ * aes_key is base64 of the hex-string form of the key (official send.ts does
  * Buffer.from(uploaded.aeskey).toString("base64") where aeskey is hex).
  */
-export async function sendImageMessage({ baseUrl, token, toUserId, text, uploaded, contextToken, runId } = {}) {
+export async function sendImageMessage({ baseUrl, token, toUserId, text, uploaded, contextToken, runId, clientId, captionClientId } = {}) {
   if (text) {
-    await sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId });
+    await sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId, clientId: captionClientId });
   }
   const imageItem = {
     type: 2, // IMAGE
@@ -401,12 +510,12 @@ export async function sendImageMessage({ baseUrl, token, toUserId, text, uploade
       mid_size: uploaded.fileSizeCiphertext,
     },
   };
-  return sendMessageItem({ baseUrl, token, toUserId, item: imageItem, contextToken, runId });
+  return sendMessageItem({ baseUrl, token, toUserId, item: imageItem, contextToken, runId, clientId });
 }
 
 /**
  * Upload a local file attachment to the Weixin CDN (media_type FILE = 3).
- * Same flow as uploadImageToCdn, no thumbnail. Follows the official
+ * Same flow as uploadImageToCdn, no thumbnail. Mirrors official
  * uploadFileAttachmentToWeixin.
  */
 export async function uploadFileToCdn({ baseUrl, token, toUserId, filePath, cdnBaseUrl = CDN_BASE_URL } = {}) {
@@ -450,9 +559,9 @@ export async function uploadFileToCdn({ baseUrl, token, toUserId, filePath, cdnB
  * caption is sent first as a separate TEXT item (official behaviour).
  * FileItem: media ref + file_name + len (plaintext bytes as string).
  */
-export async function sendFileMessage({ baseUrl, token, toUserId, text, fileName, uploaded, contextToken, runId } = {}) {
+export async function sendFileMessage({ baseUrl, token, toUserId, text, fileName, uploaded, contextToken, runId, clientId, captionClientId } = {}) {
   if (text) {
-    await sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId });
+    await sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId, clientId: captionClientId });
   }
   const fileItem = {
     type: 4, // FILE
@@ -466,13 +575,13 @@ export async function sendFileMessage({ baseUrl, token, toUserId, text, fileName
       len: String(uploaded.fileSize),
     },
   };
-  return sendMessageItem({ baseUrl, token, toUserId, item: fileItem, contextToken, runId });
+  return sendMessageItem({ baseUrl, token, toUserId, item: fileItem, contextToken, runId, clientId });
 }
 
 /**
  * Upload a local video file to the Weixin CDN (media_type VIDEO = 2).
  * Same flow as uploadImageToCdn / uploadFileToCdn, no thumbnail.
- * Follows the the official uploadVideoToWeixin.
+ * Mirrors official uploadVideoToWeixin.
  */
 export async function uploadVideoToCdn({ baseUrl, token, toUserId, filePath, cdnBaseUrl = CDN_BASE_URL } = {}) {
   const plaintext = fs.readFileSync(filePath);
@@ -514,11 +623,11 @@ export async function uploadVideoToCdn({ baseUrl, token, toUserId, filePath, cdn
  * Send a video message using a previously uploaded file. Optional text
  * caption is sent first as a separate TEXT item (official behaviour).
  * VideoItem: media ref + video_size (ciphertext bytes); no play_length or
- * thumbnail required. Follows the the official sendVideoMessageWeixin.
+ * thumbnail required. Mirrors official sendVideoMessageWeixin.
  */
-export async function sendVideoMessage({ baseUrl, token, toUserId, text, uploaded, contextToken, runId } = {}) {
+export async function sendVideoMessage({ baseUrl, token, toUserId, text, uploaded, contextToken, runId, clientId, captionClientId } = {}) {
   if (text) {
-    await sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId });
+    await sendTextMessage({ baseUrl, token, toUserId, text, contextToken, runId, clientId: captionClientId });
   }
   const videoItem = {
     type: 5, // VIDEO
@@ -531,15 +640,15 @@ export async function sendVideoMessage({ baseUrl, token, toUserId, text, uploade
       video_size: uploaded.fileSizeCiphertext,
     },
   };
-  return sendMessageItem({ baseUrl, token, toUserId, item: videoItem, contextToken, runId });
+  return sendMessageItem({ baseUrl, token, toUserId, item: videoItem, contextToken, runId, clientId });
 }
 
-// NOTE (outbound voice): NOT implemented, deliberately. The official plugin package
+// NOTE (outbound voice): NOT implemented, deliberately. The official package
 // has no voice-send path at all (no sendVoiceMessageWeixin, no SILK encoder;
 // silk-wasm only decodes inbound SILK -> PCM). Sending a voice message would
 // need a SILK encoder (native SILK SDK or equivalent), which is not available
 // here and cannot be faked with ffmpeg (no SILK encoder). Outbound voice is
-// therefore unsupported by design; 
+// therefore unsupported by design; see RESEARCH.md / MEDIA.md.
 
 /** Fetch bot config for a user (returns typing_ticket for sendTyping). */
 export async function getConfig({ baseUrl, token, ilinkUserId, contextToken } = {}) {
@@ -572,29 +681,71 @@ export async function notifyStop({ baseUrl, token } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Local state persistence (own directory, mode 0600 files)
+// Local state persistence (mirrors the official plugin's layout, own dir)
 // ---------------------------------------------------------------------------
 
 export function resolveStateDir(base = process.env.WECHAT_BRIDGE_STATE_DIR) {
   return base ? path.resolve(base) : path.join(process.cwd(), "state");
 }
 
-function readJson(file) {
+// Atomic state writes (2026-12-29, fix A): the old direct writeFileSync
+// truncated the target first, so a kill mid-write (or the rsync mirror
+// reading mid-write) produced empty/half JSON that readJson then silently
+// treated as "no state" -- cursor reset, token table emptied. Write a
+// same-directory temp file created 0600, fsync, then rename over the
+// target; readers only ever see the old or the new complete file.
+export function writeFileAtomic0600(file, content) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(
+    dir,
+    `.${path.basename(file)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
+  );
+  let fd;
   try {
-    return JSON.parse(fs.readFileSync(file, "utf-8"));
-  } catch {
+    fd = fs.openSync(tmp, "wx", 0o600);
+    fs.writeFileSync(fd, content, "utf-8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
+function readJson(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf-8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return null; // first run: genuinely no state
+    console.error(`[state] cannot read ${file}: ${String(err)}`);
+    return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    // Corrupt state must not masquerade as first-run state (2026-12-29):
+    // quarantine the bad file for inspection, log loudly, then report no
+    // state so the caller takes its explicit first-run path.
+    const quarantine = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    try {
+      fs.renameSync(file, quarantine);
+      console.error(`[state] corrupt JSON in ${file} (${String(err)}); quarantined to ${quarantine}`);
+    } catch (renameErr) {
+      console.error(`[state] corrupt JSON in ${file} (${String(err)}); quarantine failed: ${String(renameErr)}`);
+    }
     return null;
   }
 }
 
 function writeJson0600(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf-8");
-  try {
-    fs.chmodSync(file, 0o600);
-  } catch {
-    /* best effort */
-  }
+  writeFileAtomic0600(file, JSON.stringify(data, null, 2));
 }
 
 /** Account record: { token, baseUrl, userId, savedAt } in state/accounts/<id>.json */

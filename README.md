@@ -28,12 +28,22 @@ talk on WeChat.
 - **Typing indicator** shown while your agent is preparing a reply, refreshed
   automatically and cancelled on send.
 - **Reply-cap guard.** iLink allows at most 10 bot messages per user message
-  (the 11th fails server-side); the daemon caps outbound at 8 queue lines per
-  inbound message and drops the rest with a log line instead of erroring.
-- **Crash-safe queues.** The outbound offset is committed only after a line
-  is actually sent, so a kill mid-batch does not silently lose replies.
-  Failed sends retry, then dead-letter after 3 attempts so one poison line
-  cannot block the queue.
+  (the 11th fails server-side); the daemon caps outbound at 8 sent messages
+  per inbound message (a captioned media reply counts as 2), persists the
+  count across restarts, and dead-letters the rest instead of erroring.
+- **Crash-safe queues.** The inbound sync cursor is committed only after the
+  whole batch is on disk, with message-id dedupe on replay. The outbound
+  offset is committed only after a line is actually sent, only complete
+  lines are consumed, and sub-request progress (e.g. a caption already sent
+  before its media) is persisted so retries do not repeat it. State files
+  and the offset are written atomically; a corrupt offset stops sending
+  instead of rewinding to zero. Bad lines and sends that fail 3 times go to
+  `queue/dead-letter.jsonl` so one poison line cannot block the queue.
+- **Media boundaries.** Outbound media paths must resolve inside an allowed
+  root (default: the working directory; see `WECHAT_BRIDGE_MEDIA_ROOTS`) and
+  must not be credential/state files. CDN download/upload URLs must be
+  https on a `*.qq.com` host, with per-hop redirect validation, download
+  deadlines and size caps.
 - **Backoff with readable logs.** Poll failures back off exponentially
   (3s → 30s) and log once, plus a recovery line, instead of spamming.
 - **Credentials stay local.** The bot token lives in `state/` with mode 0600,
@@ -105,6 +115,7 @@ Outbound line (append one JSON object per reply):
 | `WECHAT_BRIDGE_ACCOUNT_ID` | bot account id from the QR login (required) |
 | `WECHAT_BRIDGE_STATE_DIR` | state directory, default `./state` |
 | `WECHAT_BRIDGE_CONFIRM_LOGIN` | must be `1` to run the QR login |
+| `WECHAT_BRIDGE_MEDIA_ROOTS` | colon-separated allowed roots for outbound media paths, default the working directory |
 
 State layout: `state/accounts/<account-id>.json` (token, mode 0600),
 `<account-id>.sync.json` (poll cursor), `<account-id>.context-tokens.json`

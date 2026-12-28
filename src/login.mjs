@@ -22,8 +22,11 @@ if (process.env.WECHAT_BRIDGE_CONFIRM_LOGIN !== "1") {
 
 const stateDir = resolveStateDir();
 const MAX_QR_REFRESH = 3;
+// Test doubles may point the default login host at a fake server; unset in
+// real use, where the official default applies.
+const LOGIN_DEFAULT_BASE_URL = process.env.WECHAT_BRIDGE_LOGIN_BASE_URL || DEFAULT_BASE_URL;
 
-let baseUrl = DEFAULT_BASE_URL;
+let baseUrl = LOGIN_DEFAULT_BASE_URL;
 let qr = await getBotQrCode({ baseUrl });
 let refreshCount = 1;
 console.log("Scan this URL's QR code with WeChat (ClawBot plugin) to connect:");
@@ -63,12 +66,20 @@ while (Date.now() < deadline) {
       break;
     }
     case "scaned_but_redirect":
-      if (st.redirect_host) baseUrl = `https://${st.redirect_host}`;
+      // Officially a bare host; a scheme-qualified value is accepted as-is
+      // so local test doubles can redirect to a fake server.
+      if (st.redirect_host) {
+        baseUrl = st.redirect_host.includes("://") ? st.redirect_host : `https://${st.redirect_host}`;
+      }
       break;
     case "expired": {
       refreshCount += 1;
       if (refreshCount > MAX_QR_REFRESH) throw new Error("QR code expired too many times.");
-      qr = await getBotQrCode({ baseUrl: DEFAULT_BASE_URL });
+      // The refreshed QR comes from the default host, so status polling
+      // must reset there too (2026-12-29, fix B); previously it kept
+      // querying the old redirect host for a code it never issued.
+      baseUrl = LOGIN_DEFAULT_BASE_URL;
+      qr = await getBotQrCode({ baseUrl });
       console.log("QR code refreshed, scan the new one:");
       console.log(qr.qrcode_img_content);
       break;
@@ -78,6 +89,10 @@ while (Date.now() < deadline) {
       process.exit(0);
     case "confirmed": {
       if (!st.ilink_bot_id) throw new Error("Confirmed but ilink_bot_id missing.");
+      // A confirmed response without a fresh bot_token must not save
+      // (saveAccount would silently keep any old token) nor report
+      // success (2026-12-29, fix B).
+      if (!st.bot_token) throw new Error("Confirmed but bot_token missing; not saving.");
       saveAccount(stateDir, st.ilink_bot_id, {
         token: st.bot_token,
         baseUrl: st.baseurl,

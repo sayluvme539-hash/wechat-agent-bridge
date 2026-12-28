@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 — 2026-12-29
+
+Reliability hardening from an external code review, verified against the
+live deployment and covered by fake-iLink-service tests.
+
+- Inbound: sync cursor committed only after the batch is appended, with
+  message-id dedupe and incomplete-tail repair on replay.
+- Outbound: only complete lines consumed; field validation with
+  dead-letter quarantine; atomic state/offset writes; corrupt offset
+  fail-stops instead of rewinding.
+- Reply cap counts successfully sent sub-requests (captioned media = 2),
+  persisted across restarts; sub-request progress persisted so a sent
+  caption is not repeated when its media retries.
+- Stable per-sub-request `client_id` for request correlation.
+- `getUpdates` treats `ret`/`errcode` per the official package contract,
+  with unified backoff; media downloads get deadlines and size caps.
+- Outbound media path restriction, CDN URL host validation, log redaction
+  (no raw response bodies or `errmsg`), QR-login redirect/expiry fixes.
+
 ## 0.1.0 — 2026-12-26
 
 First public release. The code has been running a real personal-assistant
